@@ -1,0 +1,27 @@
+name = "klassy-print-api"
+compatibility_date = "2026-01-01"
+pages_build_output_dir = "dist"
+
+# Cloudflare D1 Database Binding
+[[d1_databases]]
+binding = "DB"
+database_name = "klassy_print_db"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+
+# Cloudflare R2 Object Storage Binding (Product Photos & Customer Artwork)
+[[r2_buckets]]
+binding = "MEDIA_BUCKET"
+bucket_name = "klassy-print-media"
+
+# Configure secrets via:
+# wrangler secret put ADMIN_PASSWORD
+# wrangler secret put SESSION_SECRET
+# wrangler secret put RAZORPAY_KEY_ID
+# wrangler secret put RAZORPAY_KEY_SECRET
+# wrangler secret put RAZORPAY_WEBHOOK_SECRET
+# wrangler secret put PHONEPE_MERCHANT_ID
+# wrangler secret put PHONEPE_SALT_KEY
+# wrangler secret put TWILIO_ACCOUNT_SID
+# wrangler secret put TWILIO_AUTH_TOKEN
+# wrangler secret put TWILIO_PHONE_NUMBER
+# wrangler secret put TURNSTILE_SECRET_KEY

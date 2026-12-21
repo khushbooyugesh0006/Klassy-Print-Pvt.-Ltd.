@@ -1,0 +1,6 @@
+{
+  "name": "Klassy Print",
+  "description": "Personalized printing products and customized gifts including photo frames, magic mugs, t-shirts, cushions, keychains, and corporate hampers.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
