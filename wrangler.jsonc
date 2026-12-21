@@ -1,14 +1,29 @@
 {
   "name": "klassy-print",
+  "main": "cloudflare/worker.ts",
   "compatibility_date": "2026-12-15",
+  "compatibility_flags": ["nodejs_compat"],
   "build": {
     "command": "npm run build"
   },
   "assets": {
     "directory": "./dist",
-    "not_found_handling": "single-page-application"
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
   },
   "observability": {
     "enabled": true
   }
+  // Bind your Cloudflare D1 database as "DB" in Cloudflare Dashboard
+  // (Workers & Pages > klassy-print > Settings > Bindings) or uncomment below
+  // with your real database_id after running: npx wrangler d1 create klassy_print_db
+  //
+  // ,"d1_databases": [
+  //   {
+  //     "binding": "DB",
+  //     "database_name": "klassy_print_db",
+  //     "database_id": "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+  //   }
+  // ]
 }

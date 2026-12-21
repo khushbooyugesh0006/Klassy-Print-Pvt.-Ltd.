@@ -1,6 +1,13 @@
-name = "klassy-print-api"
-compatibility_date = "2026-01-01"
-pages_build_output_dir = "dist"
+name = "klassy-print"
+main = "worker.ts"
+compatibility_date = "2026-12-15"
+compatibility_flags = ["nodejs_compat"]
+
+[assets]
+directory = "../dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = ["/api/*"]
 
 # Cloudflare D1 Database Binding
 [[d1_databases]]

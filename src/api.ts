@@ -31,12 +31,21 @@ export async function apiFetch<T>(
   const apiBase = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/+$/, '');
   const targetUrl = apiBase && url.startsWith('/api') ? `${apiBase}${url}` : url;
 
-  const response = await fetch(targetUrl, {
-    credentials: 'include',
-    cache: 'no-store',
-    ...rest,
-    headers,
-  });
+  let response: Response;
+  try {
+    response = await fetch(targetUrl, {
+      credentials: 'include',
+      cache: 'no-store',
+      ...rest,
+      headers,
+    });
+  } catch {
+    const err = new Error(
+      'Unable to reach the server. Please check your internet connection, CORS settings, or try again shortly.'
+    ) as Error & { status?: number; payload?: Record<string, unknown> };
+    err.status = 0;
+    throw err;
+  }
 
   const text = await response.text();
   let data: Record<string, unknown> = {};
@@ -49,7 +58,20 @@ export async function apiFetch<T>(
   }
 
   if (!response.ok || (text.trim().length > 0 && !isJson)) {
-    const err = new Error(String(data.error || `Request failed (${response.status})`)) as Error & {
+    let message = String(data.error || '').trim();
+    if (!message || message === 'Unexpected non-JSON server response.') {
+      if (response.status === 405) {
+        message =
+          'Method not allowed (405): the API endpoint rejected this request method. Ensure the backend Worker route for /api/* is deployed.';
+      } else if (response.status === 503) {
+        message = 'Service temporarily unavailable (503). Please ensure the database binding is connected.';
+      } else if (!isJson && response.status >= 200 && response.status < 300) {
+        message = `API returned HTML instead of JSON for ${url}. Ensure /api/* routes are handled by the backend server or Cloudflare Worker.`;
+      } else {
+        message = `Request failed (${response.status})`;
+      }
+    }
+    const err = new Error(message) as Error & {
       status?: number;
       payload?: Record<string, unknown>;
     };

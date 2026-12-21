@@ -47,6 +47,7 @@ import {
   setSessionCookie,
   sha256,
   verifyPassword,
+  getAllowedCorsOrigin,
   verifyRequestOrigin,
   verifyTurnstileToken,
 } from './server/security.ts';
@@ -287,13 +288,71 @@ async function startServer() {
     })
   );
 
-  // Origin check and strict no-cache headers on API routes so deleted records are never served from stale cache
+  // CORS, OPTIONS preflight, strict no-cache, origin check, and explicit 405 method handling on /api routes
+  const AUTH_ALLOWED_METHODS: Record<string, string[]> = {
+    '/auth/otp-status': ['GET', 'OPTIONS'],
+    '/auth/otp/send': ['POST', 'OPTIONS'],
+    '/auth/register': ['POST', 'OPTIONS'],
+    '/auth/login': ['POST', 'OPTIONS'],
+    '/auth/logout': ['POST', 'OPTIONS'],
+    '/auth/forgot-password': ['POST', 'OPTIONS'],
+    '/admin/auth/status': ['GET', 'OPTIONS'],
+    '/admin/auth/claim': ['POST', 'OPTIONS'],
+    '/admin/auth/login': ['POST', 'OPTIONS'],
+    '/admin/auth/logout': ['POST', 'OPTIONS'],
+  };
+
   app.use('/api', (req, res, next) => {
     if (!req.path.startsWith('/demo-media/')) {
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
       res.setHeader('Pragma', 'no-cache');
       res.setHeader('Expires', '0');
     }
+
+    res.setHeader('Vary', 'Origin');
+    const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : '';
+    const allowedOrigin = getAllowedCorsOrigin(req);
+
+    if (originHeader && allowedOrigin) {
+      res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Content-Type, X-Requested-With, X-CSRF-Token, Authorization'
+      );
+      res.setHeader('Access-Control-Max-Age', '86400');
+    }
+
+    if (req.method.toUpperCase() === 'OPTIONS') {
+      if (originHeader && !allowedOrigin) {
+        res.status(403).json({ error: 'Cross-origin preflight request blocked.' });
+        return;
+      }
+      if (!originHeader) {
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+        res.setHeader(
+          'Access-Control-Allow-Headers',
+          'Content-Type, X-Requested-With, X-CSRF-Token, Authorization'
+        );
+      }
+      res.status(204).end();
+      return;
+    }
+
+    const normalizedPath = req.path.replace(/\/+$/, '') || '/';
+    const allowedMethods = AUTH_ALLOWED_METHODS[normalizedPath];
+    if (allowedMethods && !allowedMethods.includes(req.method.toUpperCase())) {
+      res.setHeader('Allow', allowedMethods.join(', '));
+      res.status(405).json({
+        error: `Method ${req.method.toUpperCase()} is not allowed on /api${normalizedPath}. Use ${allowedMethods
+          .filter((m) => m !== 'OPTIONS')
+          .join(' or ')}.`,
+        allowedMethods,
+      });
+      return;
+    }
+
     if (!verifyRequestOrigin(req)) {
       res.status(403).json({ error: 'Cross-origin request blocked.' });
       return;
@@ -3442,6 +3501,11 @@ async function startServer() {
     });
 
     res.json({ ok: true, receipt: mapReceiptRow(updated) });
+  });
+
+  // Return JSON 404 for unknown /api routes instead of falling through to SPA index.html
+  app.use('/api', (req, res) => {
+    res.status(404).json({ error: `API endpoint not found: ${req.method.toUpperCase()} /api${req.path}` });
   });
 
   // ================== VITE DEV OR PRODUCTION STATIC ==================

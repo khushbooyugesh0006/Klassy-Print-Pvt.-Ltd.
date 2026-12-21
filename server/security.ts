@@ -100,25 +100,55 @@ export function clearSessionCookie(req: Request, res: Response, name: string): v
   res.append('Set-Cookie', attrs.join('; '));
 }
 
+export function parseAllowedOrigins(): string[] {
+  const raw = process.env.ALLOWED_ORIGINS?.trim() || '';
+  if (!raw) return [];
+  return raw
+    .split(',')
+    .map((item) => item.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+}
+
+export function getAllowedCorsOrigin(req: Request): string | null {
+  const originHeader = req.headers.origin;
+  if (!originHeader || typeof originHeader !== 'string') return null;
+  const normalizedOrigin = originHeader.trim().replace(/\/+$/, '');
+  if (!normalizedOrigin) return null;
+
+  const forwardedHost = req.headers['x-forwarded-host'];
+  const host = (typeof forwardedHost === 'string' ? forwardedHost.split(',')[0].trim() : req.headers.host) || '';
+
+  try {
+    const originUrl = new URL(normalizedOrigin);
+    if (originUrl.protocol !== 'http:' && originUrl.protocol !== 'https:') {
+      return null;
+    }
+    if (host && originUrl.host === host) {
+      return normalizedOrigin;
+    }
+    const isLocalOrigin = originUrl.hostname === 'localhost' || originUrl.hostname === '127.0.0.1';
+    const isLocalHost = host.startsWith('localhost') || host.startsWith('127.0.0.1');
+    if (isLocalOrigin && isLocalHost) {
+      return normalizedOrigin;
+    }
+    const allowlist = parseAllowedOrigins();
+    if (allowlist.includes(normalizedOrigin)) {
+      return normalizedOrigin;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export function verifyRequestOrigin(req: Request): boolean {
   const method = req.method.toUpperCase();
   if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return true;
   if (req.path.startsWith('/api/webhooks/')) return true;
 
   const origin = req.headers.origin;
-  const forwardedHost = req.headers['x-forwarded-host'];
-  const host = (typeof forwardedHost === 'string' ? forwardedHost.split(',')[0].trim() : req.headers.host) || '';
-
-  if (origin && host) {
-    try {
-      const originUrl = new URL(origin);
-      if (originUrl.host === host) return true;
-      // Allow localhost dev transitions
-      if (originUrl.hostname === 'localhost' && host.startsWith('localhost')) return true;
-      return false;
-    } catch {
-      return false;
-    }
+  if (origin) {
+    return getAllowedCorsOrigin(req) !== null;
   }
   // If Origin is omitted (same-origin curl/server call), require X-Requested-With or Bearer token
   return Boolean(req.headers['x-requested-with'] || req.headers.authorization || req.headers['x-csrf-token']);
