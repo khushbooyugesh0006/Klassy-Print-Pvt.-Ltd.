@@ -343,3 +343,34 @@ CREATE TABLE IF NOT EXISTS brand_settings (
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- Non-destructive performance & lookup indexes
+CREATE INDEX IF NOT EXISTS idx_products_category_status ON products(category_id, status);
+CREATE INDEX IF NOT EXISTS idx_products_status ON products(status);
+CREATE INDEX IF NOT EXISTS idx_products_slug ON products(slug);
+CREATE INDEX IF NOT EXISTS idx_product_images_product_order ON product_images(product_id, is_main DESC, sort_order ASC);
+CREATE INDEX IF NOT EXISTS idx_customers_mobile ON customers(mobile);
+CREATE INDEX IF NOT EXISTS idx_customer_sessions_customer ON customer_sessions(customer_id);
+CREATE INDEX IF NOT EXISTS idx_customer_sessions_expires ON customer_sessions(expires_at);
+CREATE INDEX IF NOT EXISTS idx_admin_sessions_expires ON admin_sessions(expires_at);
+CREATE INDEX IF NOT EXISTS idx_otp_challenges_mobile_purpose ON otp_challenges(mobile, purpose);
+CREATE INDEX IF NOT EXISTS idx_customer_addresses_customer ON customer_addresses(customer_id);
+CREATE INDEX IF NOT EXISTS idx_wishlists_customer ON wishlists(customer_id);
+CREATE INDEX IF NOT EXISTS idx_orders_customer_id ON orders(customer_id);
+CREATE INDEX IF NOT EXISTS idx_orders_order_number ON orders(order_number);
+CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
+CREATE INDEX IF NOT EXISTS idx_order_items_order_id ON order_items(order_id);
+CREATE INDEX IF NOT EXISTS idx_payment_records_order_id ON payment_records(order_id);
+CREATE INDEX IF NOT EXISTS idx_payment_records_customer_id ON payment_records(customer_id);
+CREATE INDEX IF NOT EXISTS idx_banners_active_sort ON banners(is_active, sort_order ASC);
+CREATE INDEX IF NOT EXISTS idx_categories_active_sort ON categories(is_active, sort_order ASC);
+CREATE INDEX IF NOT EXISTS idx_coupons_code_active ON coupons(code, is_active);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at);
+
+-- Non-destructive singleton configuration rows (no demo products, customers, or orders)
+INSERT OR IGNORE INTO brand_settings (id, brand_name, brand_tagline)
+VALUES (1, 'Klassy Print', 'Personalized Printing & Custom Gifts Studio');
+
+INSERT OR IGNORE INTO billing_settings (id, shop_name, owner_name)
+VALUES (1, 'Klassy Print', 'Khushboo Gupta');
+
+

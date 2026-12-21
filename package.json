@@ -9,6 +9,8 @@
     "build": "vite build",
     "preview": "vite preview",
     "deploy": "npm run build && npx wrangler deploy",
+    "d1:migrate": "npx wrangler d1 execute klassy_print_db --remote --file=./cloudflare/schema.sql",
+    "d1:migrate:local": "npx wrangler d1 execute klassy_print_db --local --file=./cloudflare/schema.sql",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit"
   },

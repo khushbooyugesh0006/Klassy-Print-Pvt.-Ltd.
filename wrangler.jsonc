@@ -15,15 +15,20 @@
   "observability": {
     "enabled": true
   }
-  // Bind your Cloudflare D1 database as "DB" in Cloudflare Dashboard
-  // (Workers & Pages > klassy-print > Settings > Bindings) or uncomment below
-  // with your real database_id after running: npx wrangler d1 create klassy_print_db
+  // Cloudflare D1 Database Binding (variable name MUST be exactly "DB"):
+  // Option A (Recommended): Attach in Cloudflare Dashboard:
+  //   Workers & Pages > klassy-print > Settings > Bindings > Add > D1 database
+  //   Variable name: DB
+  //
+  // Option B (Config file): After creating your D1 database with:
+  //   npx wrangler d1 create klassy_print_db
+  // uncomment the block below and replace database_id with the real UUID returned:
   //
   // ,"d1_databases": [
   //   {
   //     "binding": "DB",
   //     "database_name": "klassy_print_db",
-  //     "database_id": "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+  //     "database_id": "PASTE_REAL_D1_DATABASE_UUID_HERE"
   //   }
   // ]
 }
