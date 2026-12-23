@@ -273,3 +273,85 @@ export interface BrandSettings {
   updatedAt: string;
 }
 
+export type FestivalPresetKey =
+  | 'happy-new-year'
+  | 'makar-sankranti'
+  | 'valentines-day'
+  | 'holi'
+  | 'eid'
+  | 'raksha-bandhan'
+  | 'independence-day'
+  | 'janmashtami'
+  | 'ganesh-chaturthi'
+  | 'navratri'
+  | 'dussehra'
+  | 'diwali'
+  | 'chhath-puja'
+  | 'christmas'
+  | 'custom';
+
+export interface FestivalThemeConfig {
+  bgFrom: string;
+  bgVia: string;
+  bgTo: string;
+  accentColor: string;
+  secondaryAccent: string;
+  textColor: string;
+  badgeText: string;
+  typographyStyle: 'gold-silver' | 'classic-festive' | 'vibrant' | 'royal' | 'minimal';
+}
+
+export interface FestivalEffectsConfig {
+  fireworks: boolean;
+  flowers: boolean;
+  confetti: boolean;
+  snowfall: boolean;
+  lights: boolean;
+  music: boolean;
+  speed: 'slow' | 'normal' | 'fast';
+  intensity: 'low' | 'medium' | 'high';
+}
+
+export interface FestivalBannerItem {
+  id: number;
+  campaignId: number;
+  title: string;
+  subtitle: string;
+  desktopImageUrl: string;
+  mobileImageUrl: string;
+  ctaText: string;
+  targetLink: string;
+  startAt: string | null;
+  endAt: string | null;
+  isVisible: boolean;
+  sortOrder: number;
+  createdAt?: string;
+}
+
+export type FestivalComputedState = 'live' | 'scheduled' | 'ended' | 'paused' | 'draft';
+
+export interface FestivalCampaign {
+  id: number;
+  name: string;
+  presetKey: FestivalPresetKey;
+  headline: string;
+  subtitle: string;
+  offerLine: string;
+  ctaText: string;
+  ctaLink: string;
+  theme: FestivalThemeConfig;
+  effects: FestivalEffectsConfig;
+  startAt: string | null;
+  endAt: string | null;
+  countdownTarget: string | null;
+  showCountdown: boolean;
+  isEnabled: boolean;
+  status: 'draft' | 'published' | 'paused';
+  priority: number;
+  computedState?: FestivalComputedState;
+  banners: FestivalBannerItem[];
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+

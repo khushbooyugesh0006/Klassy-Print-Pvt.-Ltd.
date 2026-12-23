@@ -1,4 +1,27 @@
 import crypto from 'node:crypto';
+import {
+  buildEnvStatusPayload,
+  ENV_VAR_MAP,
+  NON_SECRET_ENV_KEYS,
+  pushCloudflareWorkerSecret,
+  SECRET_ENV_KEYS,
+  testR2Connection,
+  testTurnstileConnection,
+  testTwilioConnection,
+  validateNonSecretValue,
+  type EnvVarKey,
+} from '../server/systemConfig.ts';
+import {
+  computeCampaignState,
+  isBannerLiveNow,
+  mapFestivalBannerRow,
+  mapFestivalCampaignRow,
+  normalizeEffectsConfig,
+  normalizeThemeConfig,
+  safeJsonParse,
+  sanitizeBannerLink,
+  sanitizeIsoDateOrNull,
+} from '../server/festivals.ts';
 
 /**
  * Klassy Print — Cloudflare Workers API Entry Point
@@ -42,6 +65,14 @@ const INTERNAL_SETTING_KEYS = new Set([
   'twilio_account_sid',
   'twilio_auth_token',
   'whatsapp_access_token',
+  'env_config_updated_at',
+  'env_meta_VITE_API_BASE_URL',
+  'env_meta_ALLOWED_ORIGINS',
+  'env_meta_R2_ACCOUNT_ID',
+  'env_meta_R2_BUCKET_NAME',
+  'env_meta_R2_PUBLIC_URL',
+  'env_meta_TURNSTILE_SITE_KEY',
+  'env_meta_TWILIO_PHONE_NUMBER',
 ]);
 
 interface D1PreparedStatementLike {
@@ -60,12 +91,32 @@ interface AssetsFetcherLike {
   fetch(request: Request): Promise<Response>;
 }
 
+interface R2BucketLike {
+  list(options?: { limit?: number }): Promise<{ objects?: unknown[] }>;
+  put(
+    key: string,
+    value: ArrayBuffer | Uint8Array,
+    options?: { httpMetadata?: { contentType?: string } }
+  ): Promise<unknown>;
+  get(
+    key: string
+  ): Promise<{ body: ReadableStream; httpMetadata?: { contentType?: string } } | null>;
+  delete?(key: string): Promise<void>;
+}
+
 export interface WorkerEnv {
   ASSETS?: AssetsFetcherLike;
   DB?: D1DatabaseLike;
+  MEDIA_BUCKET?: R2BucketLike;
   ADMIN_PASSWORD?: string;
   SESSION_SECRET?: string;
   ALLOWED_ORIGINS?: string;
+  VITE_API_BASE_URL?: string;
+  R2_ACCOUNT_ID?: string;
+  R2_ACCESS_KEY_ID?: string;
+  R2_SECRET_ACCESS_KEY?: string;
+  R2_BUCKET_NAME?: string;
+  R2_PUBLIC_URL?: string;
   TURNSTILE_SITE_KEY?: string;
   TURNSTILE_SECRET_KEY?: string;
   TWILIO_ACCOUNT_SID?: string;
@@ -77,6 +128,9 @@ export interface WorkerEnv {
   RAZORPAY_KEY_SECRET?: string;
   PHONEPE_MERCHANT_ID?: string;
   PHONEPE_SALT_KEY?: string;
+  CF_API_TOKEN?: string;
+  CF_ACCOUNT_ID?: string;
+  CF_WORKER_NAME?: string;
 }
 
 interface CustomerSessionInfo {
@@ -669,6 +723,11 @@ const ROUTE_ALLOWED_METHODS: Record<string, string[]> = {
   '/api/admin/brand': ['GET', 'PUT', 'OPTIONS'],
   '/api/admin/payments': ['GET', 'OPTIONS'],
   '/api/admin/audit-logs': ['GET', 'OPTIONS'],
+  '/api/admin/system/env': ['GET', 'PUT', 'OPTIONS'],
+  '/api/admin/system/test-connection': ['POST', 'OPTIONS'],
+  '/api/festivals/active': ['GET', 'OPTIONS'],
+  '/api/admin/festivals': ['GET', 'POST', 'OPTIONS'],
+  '/api/admin/festivals/upload-banner': ['POST', 'OPTIONS'],
 };
 
 async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Response> {
@@ -760,6 +819,40 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
       whatsappConfigured: status.whatsappOtpConfigured,
       anyOtpConfigured: status.smsOtpConfigured || status.whatsappOtpConfigured,
     });
+  }
+
+  // Public R2 Media Proxy (strictly allowlisted image extensions, no traversal)
+  if (pathname.startsWith('/api/r2-media/') && method === 'GET') {
+    if (!env.MEDIA_BUCKET) {
+      return jsonResponse(request, env, { error: 'R2 media bucket (MEDIA_BUCKET) is not configured.' }, 503);
+    }
+    const rawKey = pathname.slice('/api/r2-media/'.length);
+    let key = '';
+    try {
+      key = decodeURIComponent(rawKey).replace(/^\/+/, '');
+    } catch {
+      return jsonResponse(request, env, { error: 'Invalid media key.' }, 400);
+    }
+    if (!key || key.includes('..') || !/^[a-zA-Z0-9/_-]+\.(jpg|jpeg|png|webp|gif)$/i.test(key)) {
+      return jsonResponse(request, env, { error: 'Invalid media path.' }, 400);
+    }
+    const obj = await env.MEDIA_BUCKET.get(key);
+    if (!obj) {
+      return jsonResponse(request, env, { error: 'Media object not found.' }, 404);
+    }
+    const headers = buildCorsHeaders(request, env);
+    const extMatch = key.toLowerCase().match(/\.(jpg|jpeg|png|webp|gif)$/);
+    const extMime: Record<string, string> = {
+      jpg: 'image/jpeg',
+      jpeg: 'image/jpeg',
+      png: 'image/png',
+      webp: 'image/webp',
+      gif: 'image/gif',
+    };
+    headers.set('Content-Type', obj.httpMetadata?.contentType || extMime[extMatch?.[1] || 'png'] || 'application/octet-stream');
+    headers.set('X-Content-Type-Options', 'nosniff');
+    headers.set('Cache-Control', 'public, max-age=31536000, immutable');
+    return new Response(obj.body, { status: 200, headers });
   }
 
   // Require D1 binding for all database-backed routes
@@ -854,6 +947,38 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
           turnstileSiteKey: integrations.turnstileSiteKey,
         },
       });
+    }
+
+    // ================== PUBLIC ACTIVE FESTIVAL (D1) ==================
+    if (pathname === '/api/festivals/active' && method === 'GET') {
+      const nowMs = Date.now();
+      const rowsRes = await db
+        .prepare(
+          `SELECT * FROM festival_campaigns
+           WHERE is_enabled = 1 AND status = 'published'
+           ORDER BY priority DESC, id DESC`
+        )
+        .all<Record<string, unknown>>();
+
+      for (const row of rowsRes.results || []) {
+        const startAt = row.start_at ? String(row.start_at) : null;
+        const endAt = row.end_at ? String(row.end_at) : null;
+        const state = computeCampaignState({ isEnabled: true, status: 'published', startAt, endAt }, nowMs);
+        if (state === 'live') {
+          const bannersRes = await db
+            .prepare(`SELECT * FROM festival_banners WHERE campaign_id = ? ORDER BY sort_order ASC, id ASC`)
+            .bind(Number(row.id))
+            .all<Record<string, unknown>>();
+          const liveBanners = (bannersRes.results || [])
+            .map(mapFestivalBannerRow)
+            .filter((b) => isBannerLiveNow(b, nowMs));
+          return jsonResponse(request, env, {
+            activeCampaign: mapFestivalCampaignRow(row, liveBanners),
+            serverTime: new Date(nowMs).toISOString(),
+          });
+        }
+      }
+      return jsonResponse(request, env, { activeCampaign: null, serverTime: new Date(nowMs).toISOString() });
     }
 
     // ================== PRODUCTS (D1) ==================
@@ -2564,6 +2689,649 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
       if (pathname === '/api/admin/audit-logs' && method === 'GET') {
         const res = await db.prepare(`SELECT * FROM audit_logs ORDER BY id DESC LIMIT 100`).all();
         return jsonResponse(request, env, { logs: res.results || [] });
+      }
+
+      // ================== ADMIN FESTIVAL MANAGER (D1 + R2) ==================
+      const loadWorkerFestivalById = async (campaignId: number) => {
+        const row = await db
+          .prepare(`SELECT * FROM festival_campaigns WHERE id = ?`)
+          .bind(campaignId)
+          .first<Record<string, unknown>>();
+        if (!row) return null;
+        const bRes = await db
+          .prepare(`SELECT * FROM festival_banners WHERE campaign_id = ? ORDER BY sort_order ASC, id ASC`)
+          .bind(campaignId)
+          .all<Record<string, unknown>>();
+        return mapFestivalCampaignRow(row, (bRes.results || []).map(mapFestivalBannerRow));
+      };
+
+      const detectWorkerImageExt = (bytes: Uint8Array): { ext: string; mime: string } | null => {
+        if (bytes.length < 12) return null;
+        if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+          return { ext: 'jpg', mime: 'image/jpeg' };
+        }
+        if (
+          bytes[0] === 0x89 &&
+          bytes[1] === 0x50 &&
+          bytes[2] === 0x4e &&
+          bytes[3] === 0x47 &&
+          bytes[4] === 0x0d &&
+          bytes[5] === 0x0a &&
+          bytes[6] === 0x1a &&
+          bytes[7] === 0x0a
+        ) {
+          return { ext: 'png', mime: 'image/png' };
+        }
+        if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) {
+          return { ext: 'gif', mime: 'image/gif' };
+        }
+        if (
+          bytes[0] === 0x52 &&
+          bytes[1] === 0x49 &&
+          bytes[2] === 0x46 &&
+          bytes[3] === 0x46 &&
+          bytes[8] === 0x57 &&
+          bytes[9] === 0x45 &&
+          bytes[10] === 0x42 &&
+          bytes[11] === 0x50
+        ) {
+          return { ext: 'webp', mime: 'image/webp' };
+        }
+        return null;
+      };
+
+      if (pathname === '/api/admin/festivals' && method === 'GET') {
+        const rowsRes = await db
+          .prepare(`SELECT * FROM festival_campaigns ORDER BY priority DESC, id DESC`)
+          .all<Record<string, unknown>>();
+        const campaigns = [];
+        for (const row of rowsRes.results || []) {
+          const bRes = await db
+            .prepare(`SELECT * FROM festival_banners WHERE campaign_id = ? ORDER BY sort_order ASC, id ASC`)
+            .bind(Number(row.id))
+            .all<Record<string, unknown>>();
+          campaigns.push(mapFestivalCampaignRow(row, (bRes.results || []).map(mapFestivalBannerRow)));
+        }
+        return jsonResponse(request, env, {
+          campaigns,
+          r2Active: Boolean(env.MEDIA_BUCKET),
+          serverTime: new Date().toISOString(),
+        });
+      }
+
+      if (pathname === '/api/admin/festivals/upload-banner' && method === 'POST') {
+        if (!env.MEDIA_BUCKET) {
+          return jsonResponse(
+            request,
+            env,
+            {
+              error:
+                'Cloudflare R2 storage binding (MEDIA_BUCKET) is not connected. Bind your R2 bucket in Cloudflare Dashboard or paste an external image URL.',
+              code: 'R2_NOT_BOUND',
+            },
+            503
+          );
+        }
+        let formData: FormData;
+        try {
+          formData = await request.formData();
+        } catch {
+          return jsonResponse(request, env, { error: 'Invalid multipart upload request.' }, 400);
+        }
+        const fileEntry = formData.get('file');
+        if (!fileEntry || typeof fileEntry === 'string' || typeof (fileEntry as File).arrayBuffer !== 'function') {
+          return jsonResponse(request, env, { error: 'Select a valid banner image file.' }, 400);
+        }
+        const fileObj = fileEntry as File;
+        if (fileObj.size <= 0 || fileObj.size > 5 * 1024 * 1024) {
+          return jsonResponse(request, env, { error: 'Banner image must be between 1 byte and 5MB.' }, 400);
+        }
+        const buf = new Uint8Array(await fileObj.arrayBuffer());
+        const detected = detectWorkerImageExt(buf);
+        if (!detected) {
+          return jsonResponse(
+            request,
+            env,
+            { error: 'Unsupported file type. Upload a valid JPG, PNG, WEBP, or GIF image (max 5MB).' },
+            400
+          );
+        }
+        const key = `banners/${Date.now()}-${generateToken(8)}.${detected.ext}`;
+        await env.MEDIA_BUCKET.put(key, buf, { httpMetadata: { contentType: detected.mime } });
+        const publicBase = (env.R2_PUBLIC_URL || '').trim().replace(/\/+$/, '');
+        const publicUrl = publicBase ? `${publicBase}/${key}` : `/api/r2-media/${key}`;
+        await writeAuditLog(db, {
+          actorType: 'admin',
+          actorId: admin.adminId,
+          action: 'festival_banner_uploaded',
+          targetType: 'festival_banner_media',
+          targetId: key,
+          details: { storageProvider: 'r2' },
+          ipAddress: ip,
+        });
+        return jsonResponse(request, env, { url: publicUrl, storageProvider: 'r2' }, 201);
+      }
+
+      if (pathname === '/api/admin/festivals' && method === 'POST') {
+        const b = await readJsonBody(request);
+        const name = String(b.name || '').trim().slice(0, 120);
+        if (!name) {
+          return jsonResponse(request, env, { error: 'Campaign name is required.' }, 400);
+        }
+        const startAt = sanitizeIsoDateOrNull(b.startAt);
+        const endAt = sanitizeIsoDateOrNull(b.endAt);
+        if (startAt && endAt && Date.parse(endAt) <= Date.parse(startAt)) {
+          return jsonResponse(request, env, { error: 'End date must be after the start date.' }, 400);
+        }
+        const status = b.status === 'published' || b.status === 'paused' ? b.status : 'draft';
+        const info = await db
+          .prepare(
+            `INSERT INTO festival_campaigns (
+               name, preset_key, headline, subtitle, offer_line, cta_text, cta_link,
+               theme_json, effects_json, start_at, end_at, countdown_target,
+               show_countdown, is_enabled, status, priority
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .bind(
+            name,
+            String(b.presetKey || 'custom').trim().slice(0, 48),
+            String(b.headline || name).trim().slice(0, 140),
+            String(b.subtitle || '').trim().slice(0, 220),
+            String(b.offerLine || '').trim().slice(0, 220),
+            String(b.ctaText || 'Shop Now').trim().slice(0, 60),
+            sanitizeBannerLink(b.ctaLink, '#catalog'),
+            JSON.stringify(normalizeThemeConfig(b.theme)),
+            JSON.stringify(normalizeEffectsConfig(b.effects)),
+            startAt,
+            endAt,
+            sanitizeIsoDateOrNull(b.countdownTarget),
+            b.showCountdown ? 1 : 0,
+            b.isEnabled === false ? 0 : 1,
+            status,
+            Number.isFinite(Number(b.priority)) ? Number(b.priority) : 0
+          )
+          .run();
+        const newId = Number(info.meta?.last_row_id || 0);
+        await writeAuditLog(db, {
+          actorType: 'admin',
+          actorId: admin.adminId,
+          action: 'festival_campaign_created',
+          targetType: 'festival_campaign',
+          targetId: String(newId),
+          details: { name, presetKey: b.presetKey || 'custom', status },
+          ipAddress: ip,
+        });
+        return jsonResponse(request, env, { ok: true, campaign: await loadWorkerFestivalById(newId) }, 201);
+      }
+
+      const festToggleMatch = pathname.match(/^\/api\/admin\/festivals\/(\d+)\/toggle$/);
+      if (festToggleMatch && method === 'POST') {
+        const id = Number(festToggleMatch[1]);
+        const existing = await db
+          .prepare(`SELECT id, name, is_enabled, status FROM festival_campaigns WHERE id = ?`)
+          .bind(id)
+          .first<{ id: number; name: string; is_enabled: number; status: string }>();
+        if (!existing) {
+          return jsonResponse(request, env, { error: 'Festival campaign not found.' }, 404);
+        }
+        const b = await readJsonBody(request);
+        const nextEnabled = b.isEnabled !== undefined ? (b.isEnabled ? 1 : 0) : existing.is_enabled === 1 ? 0 : 1;
+        const nextStatus = nextEnabled === 1 && existing.status === 'paused' ? 'published' : existing.status;
+        await db
+          .prepare(`UPDATE festival_campaigns SET is_enabled = ?, status = ?, updated_at = datetime('now') WHERE id = ?`)
+          .bind(nextEnabled, nextStatus, id)
+          .run();
+        await writeAuditLog(db, {
+          actorType: 'admin',
+          actorId: admin.adminId,
+          action: nextEnabled === 1 ? 'festival_campaign_enabled' : 'festival_campaign_disabled',
+          targetType: 'festival_campaign',
+          targetId: String(id),
+          details: { name: existing.name },
+          ipAddress: ip,
+        });
+        return jsonResponse(request, env, { ok: true, campaign: await loadWorkerFestivalById(id) });
+      }
+
+      const festBannersCreateMatch = pathname.match(/^\/api\/admin\/festivals\/(\d+)\/banners$/);
+      if (festBannersCreateMatch && method === 'POST') {
+        const campaignId = Number(festBannersCreateMatch[1]);
+        const exists = await db
+          .prepare(`SELECT id FROM festival_campaigns WHERE id = ?`)
+          .bind(campaignId)
+          .first<{ id: number }>();
+        if (!exists) {
+          return jsonResponse(request, env, { error: 'Festival campaign not found.' }, 404);
+        }
+        const b = await readJsonBody(request);
+        const desktopImageUrl = sanitizeImageUrl(String(b.desktopImageUrl || ''));
+        const mobileImageUrl = sanitizeImageUrl(String(b.mobileImageUrl || ''));
+        if (!desktopImageUrl && !mobileImageUrl) {
+          return jsonResponse(request, env, { error: 'Upload or provide at least a desktop or mobile banner image.' }, 400);
+        }
+        const info = await db
+          .prepare(
+            `INSERT INTO festival_banners (
+               campaign_id, title, subtitle, desktop_image_url, mobile_image_url,
+               cta_text, target_link, start_at, end_at, is_visible, sort_order
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .bind(
+            campaignId,
+            String(b.title || '').trim().slice(0, 140),
+            String(b.subtitle || '').trim().slice(0, 220),
+            desktopImageUrl,
+            mobileImageUrl,
+            String(b.ctaText || 'Shop Now').trim().slice(0, 60),
+            sanitizeBannerLink(b.targetLink, '#catalog'),
+            sanitizeIsoDateOrNull(b.startAt),
+            sanitizeIsoDateOrNull(b.endAt),
+            b.isVisible === false ? 0 : 1,
+            Number(b.sortOrder || 0)
+          )
+          .run();
+        return jsonResponse(
+          request,
+          env,
+          { ok: true, bannerId: Number(info.meta?.last_row_id || 0), campaign: await loadWorkerFestivalById(campaignId) },
+          201
+        );
+      }
+
+      const festBannerItemMatch = pathname.match(/^\/api\/admin\/festivals\/banners\/(\d+)$/);
+      if (festBannerItemMatch && (method === 'PUT' || method === 'DELETE')) {
+        const bannerId = Number(festBannerItemMatch[1]);
+        const existing = await db
+          .prepare(`SELECT * FROM festival_banners WHERE id = ?`)
+          .bind(bannerId)
+          .first<Record<string, unknown>>();
+        if (!existing) {
+          return jsonResponse(request, env, { error: 'Festival banner not found.' }, 404);
+        }
+        if (method === 'DELETE') {
+          await db.prepare(`DELETE FROM festival_banners WHERE id = ?`).bind(bannerId).run();
+          return jsonResponse(request, env, {
+            ok: true,
+            campaign: await loadWorkerFestivalById(Number(existing.campaign_id)),
+          });
+        }
+        const b = await readJsonBody(request);
+        await db
+          .prepare(
+            `UPDATE festival_banners
+             SET title = ?, subtitle = ?, desktop_image_url = ?, mobile_image_url = ?,
+                 cta_text = ?, target_link = ?, start_at = ?, end_at = ?, is_visible = ?, sort_order = ?
+             WHERE id = ?`
+          )
+          .bind(
+            String(b.title ?? existing.title).trim().slice(0, 140),
+            String(b.subtitle ?? existing.subtitle).trim().slice(0, 220),
+            b.desktopImageUrl !== undefined
+              ? sanitizeImageUrl(String(b.desktopImageUrl))
+              : String(existing.desktop_image_url || ''),
+            b.mobileImageUrl !== undefined
+              ? sanitizeImageUrl(String(b.mobileImageUrl))
+              : String(existing.mobile_image_url || ''),
+            String(b.ctaText ?? existing.cta_text).trim().slice(0, 60),
+            sanitizeBannerLink(b.targetLink ?? existing.target_link, '#catalog'),
+            b.startAt !== undefined
+              ? sanitizeIsoDateOrNull(b.startAt)
+              : existing.start_at
+                ? String(existing.start_at)
+                : null,
+            b.endAt !== undefined
+              ? sanitizeIsoDateOrNull(b.endAt)
+              : existing.end_at
+                ? String(existing.end_at)
+                : null,
+            b.isVisible !== undefined ? (b.isVisible ? 1 : 0) : Number(existing.is_visible ?? 1),
+            b.sortOrder !== undefined ? Number(b.sortOrder || 0) : Number(existing.sort_order || 0),
+            bannerId
+          )
+          .run();
+        return jsonResponse(request, env, {
+          ok: true,
+          campaign: await loadWorkerFestivalById(Number(existing.campaign_id)),
+        });
+      }
+
+      const festItemMatch = pathname.match(/^\/api\/admin\/festivals\/(\d+)$/);
+      if (festItemMatch && (method === 'PUT' || method === 'DELETE')) {
+        const id = Number(festItemMatch[1]);
+        const existing = await db
+          .prepare(`SELECT * FROM festival_campaigns WHERE id = ?`)
+          .bind(id)
+          .first<Record<string, unknown>>();
+        if (!existing) {
+          return jsonResponse(request, env, { error: 'Festival campaign not found.' }, 404);
+        }
+        if (method === 'DELETE') {
+          await db.prepare(`DELETE FROM festival_campaigns WHERE id = ?`).bind(id).run();
+          await writeAuditLog(db, {
+            actorType: 'admin',
+            actorId: admin.adminId,
+            action: 'festival_campaign_deleted',
+            targetType: 'festival_campaign',
+            targetId: String(id),
+            details: { name: String(existing.name || '') },
+            ipAddress: ip,
+          });
+          return jsonResponse(request, env, { ok: true, deletedId: id });
+        }
+        const b = await readJsonBody(request);
+        const name = String(b.name ?? existing.name).trim().slice(0, 120);
+        if (!name) {
+          return jsonResponse(request, env, { error: 'Campaign name cannot be empty.' }, 400);
+        }
+        const startAt =
+          b.startAt !== undefined
+            ? sanitizeIsoDateOrNull(b.startAt)
+            : existing.start_at
+              ? String(existing.start_at)
+              : null;
+        const endAt =
+          b.endAt !== undefined
+            ? sanitizeIsoDateOrNull(b.endAt)
+            : existing.end_at
+              ? String(existing.end_at)
+              : null;
+        if (startAt && endAt && Date.parse(endAt) <= Date.parse(startAt)) {
+          return jsonResponse(request, env, { error: 'End date must be after the start date.' }, 400);
+        }
+        const status =
+          b.status === 'draft' || b.status === 'published' || b.status === 'paused'
+            ? b.status
+            : String(existing.status);
+        await db
+          .prepare(
+            `UPDATE festival_campaigns
+             SET name = ?, preset_key = ?, headline = ?, subtitle = ?, offer_line = ?, cta_text = ?, cta_link = ?,
+                 theme_json = ?, effects_json = ?, start_at = ?, end_at = ?, countdown_target = ?,
+                 show_countdown = ?, is_enabled = ?, status = ?, priority = ?, updated_at = datetime('now')
+             WHERE id = ?`
+          )
+          .bind(
+            name,
+            String(b.presetKey ?? existing.preset_key).trim().slice(0, 48),
+            String(b.headline ?? existing.headline).trim().slice(0, 140),
+            String(b.subtitle ?? existing.subtitle).trim().slice(0, 220),
+            String(b.offerLine ?? existing.offer_line).trim().slice(0, 220),
+            String(b.ctaText ?? existing.cta_text).trim().slice(0, 60),
+            sanitizeBannerLink(b.ctaLink ?? existing.cta_link, '#catalog'),
+            JSON.stringify(normalizeThemeConfig(b.theme ?? safeJsonParse(existing.theme_json))),
+            JSON.stringify(normalizeEffectsConfig(b.effects ?? safeJsonParse(existing.effects_json))),
+            startAt,
+            endAt,
+            b.countdownTarget !== undefined
+              ? sanitizeIsoDateOrNull(b.countdownTarget)
+              : existing.countdown_target
+                ? String(existing.countdown_target)
+                : null,
+            b.showCountdown !== undefined ? (b.showCountdown ? 1 : 0) : Number(existing.show_countdown || 0),
+            b.isEnabled !== undefined ? (b.isEnabled ? 1 : 0) : Number(existing.is_enabled ?? 1),
+            status,
+            b.priority !== undefined && Number.isFinite(Number(b.priority))
+              ? Number(b.priority)
+              : Number(existing.priority || 0),
+            id
+          )
+          .run();
+        await writeAuditLog(db, {
+          actorType: 'admin',
+          actorId: admin.adminId,
+          action: 'festival_campaign_updated',
+          targetType: 'festival_campaign',
+          targetId: String(id),
+          details: { name, status },
+          ipAddress: ip,
+        });
+        return jsonResponse(request, env, { ok: true, campaign: await loadWorkerFestivalById(id) });
+      }
+
+      // ================== ADMIN ENVIRONMENT & API SETTINGS (D1 + WORKER SECRETS) ==================
+      if (
+        pathname === '/api/admin/system/env' ||
+        pathname === '/api/admin/system/test-connection'
+      ) {
+        const metaRes = await db
+          .prepare(`SELECT key, value FROM store_settings WHERE key = 'env_config_updated_at' OR key LIKE 'env_meta_%'`)
+          .all<{ key: string; value: string }>();
+        const dbMeta: Record<string, string> = {};
+        let lastUpdated: string | null = null;
+        for (const r of metaRes.results || []) {
+          if (r.key === 'env_config_updated_at') lastUpdated = r.value || null;
+          else dbMeta[r.key] = r.value;
+        }
+
+        const workerEnvMap: Record<string, string | undefined> = {
+          VITE_API_BASE_URL: env.VITE_API_BASE_URL,
+          ALLOWED_ORIGINS: env.ALLOWED_ORIGINS,
+          SESSION_SECRET: env.SESSION_SECRET,
+          R2_ACCOUNT_ID: env.R2_ACCOUNT_ID,
+          R2_ACCESS_KEY_ID: env.R2_ACCESS_KEY_ID,
+          R2_SECRET_ACCESS_KEY: env.R2_SECRET_ACCESS_KEY,
+          R2_BUCKET_NAME: env.R2_BUCKET_NAME,
+          R2_PUBLIC_URL: env.R2_PUBLIC_URL,
+          TURNSTILE_SITE_KEY: env.TURNSTILE_SITE_KEY,
+          TURNSTILE_SECRET_KEY: env.TURNSTILE_SECRET_KEY,
+          TWILIO_ACCOUNT_SID: env.TWILIO_ACCOUNT_SID,
+          TWILIO_AUTH_TOKEN: env.TWILIO_AUTH_TOKEN,
+          TWILIO_PHONE_NUMBER: env.TWILIO_PHONE_NUMBER,
+        };
+        const secretSyncAvailable = Boolean(env.CF_API_TOKEN?.trim() && env.CF_ACCOUNT_ID?.trim());
+
+        if (pathname === '/api/admin/system/env' && method === 'GET') {
+          const tableRes = await db.prepare(`SELECT COUNT(*) as c FROM sqlite_master WHERE type = 'table'`).first<{ c: number }>();
+          const payload = buildEnvStatusPayload({
+            runtime: 'cloudflare-workers-d1',
+            envValues: workerEnvMap,
+            dbMeta,
+            lastUpdated,
+            hasNativeR2Binding: Boolean(env.MEDIA_BUCKET),
+            secretSyncAvailable,
+            dbHealth: {
+              status: 'connected',
+              configured: true,
+              engine: 'Cloudflare D1 (DB)',
+              message: `Cloudflare D1 bound and connected (${Number(tableRes?.c || 0)} tables).`,
+            },
+          });
+          return jsonResponse(request, env, payload);
+        }
+
+        if (pathname === '/api/admin/system/env' && method === 'PUT') {
+          const body = await readJsonBody(request);
+          const rawUpdates = body.updates;
+          if (!rawUpdates || typeof rawUpdates !== 'object' || Array.isArray(rawUpdates)) {
+            return jsonResponse(request, env, { error: 'Provide an "updates" object with configuration keys.' }, 400);
+          }
+
+          const entries = Object.entries(rawUpdates as Record<string, unknown>);
+          if (entries.length === 0) {
+            return jsonResponse(request, env, { error: 'No configuration changes submitted.' }, 400);
+          }
+
+          const updatedNonSecretKeys: string[] = [];
+          const syncedSecretKeys: string[] = [];
+          const secretSyncRequired: string[] = [];
+          const secretErrors: Array<{ key: string; error: string }> = [];
+          const validationErrors: string[] = [];
+
+          const cfApiToken = env.CF_API_TOKEN?.trim() || '';
+          const cfAccountId = env.CF_ACCOUNT_ID?.trim() || '';
+          const cfWorkerName = env.CF_WORKER_NAME?.trim() || 'klassy-print';
+
+          for (const [rawKey, rawVal] of entries) {
+            if (!ENV_VAR_MAP.has(rawKey)) {
+              validationErrors.push(`Unsupported configuration key: ${rawKey}`);
+              continue;
+            }
+            const key = rawKey as EnvVarKey;
+            const strVal = String(rawVal ?? '');
+
+            if (NON_SECRET_ENV_KEYS.has(key)) {
+              const checked = validateNonSecretValue(key, strVal);
+              if (!checked.ok) {
+                validationErrors.push(checked.error || `Invalid value for ${key}.`);
+                continue;
+              }
+              await db
+                .prepare(
+                  `INSERT INTO store_settings (key, value, updated_at) VALUES (?, ?, datetime('now'))
+                   ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
+                )
+                .bind(`env_meta_${key}`, checked.normalized)
+                .run();
+              dbMeta[`env_meta_${key}`] = checked.normalized;
+              updatedNonSecretKeys.push(key);
+            } else if (SECRET_ENV_KEYS.has(key)) {
+              const trimmed = strVal.trim();
+              if (!trimmed) continue;
+              if (trimmed.length < 8) {
+                validationErrors.push(`${key} appears too short to be a valid secret.`);
+                continue;
+              }
+              if (!secretSyncAvailable) {
+                secretSyncRequired.push(key);
+                continue;
+              }
+              const pushResult = await pushCloudflareWorkerSecret({
+                cfApiToken,
+                cfAccountId,
+                workerName: cfWorkerName,
+                secretName: key,
+                secretValue: trimmed,
+              });
+              if (pushResult.ok) syncedSecretKeys.push(key);
+              else secretErrors.push({ key, error: pushResult.error || `Failed to sync ${key}.` });
+            }
+          }
+
+          if (validationErrors.length > 0) {
+            return jsonResponse(request, env, { error: validationErrors[0], validationErrors }, 400);
+          }
+
+          const nowIso = new Date().toISOString();
+          if (updatedNonSecretKeys.length > 0 || syncedSecretKeys.length > 0) {
+            await db
+              .prepare(
+                `INSERT INTO store_settings (key, value, updated_at) VALUES ('env_config_updated_at', ?, datetime('now'))
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
+              )
+              .bind(nowIso)
+              .run();
+            lastUpdated = nowIso;
+          }
+
+          await writeAuditLog(db, {
+            actorType: 'admin',
+            actorId: admin.adminId,
+            action: 'env_config_updated',
+            targetType: 'system_env',
+            targetId: 'configuration',
+            details: {
+              updatedNonSecretKeys,
+              syncedSecretKeys,
+              secretSyncRequired,
+              secretErrorKeys: secretErrors.map((e) => e.key),
+            },
+            ipAddress: ip,
+          });
+
+          const statusPayload = buildEnvStatusPayload({
+            runtime: 'cloudflare-workers-d1',
+            envValues: workerEnvMap,
+            dbMeta,
+            lastUpdated,
+            hasNativeR2Binding: Boolean(env.MEDIA_BUCKET),
+            secretSyncAvailable,
+            dbHealth: {
+              status: 'connected',
+              configured: true,
+              engine: 'Cloudflare D1 (DB)',
+              message: 'Cloudflare D1 connected.',
+            },
+          });
+
+          return jsonResponse(
+            request,
+            env,
+            {
+              ok: secretErrors.length === 0 && secretSyncRequired.length === 0,
+              updatedNonSecretKeys,
+              syncedSecretKeys,
+              secretSyncRequired,
+              secretErrors,
+              wranglerCommands: secretSyncRequired.map((k) => `npx wrangler secret put ${k}`),
+              lastUpdated,
+              config: statusPayload,
+            },
+            secretErrors.length > 0 ? 502 : 200
+          );
+        }
+
+        if (pathname === '/api/admin/system/test-connection' && method === 'POST') {
+          const body = await readJsonBody(request);
+          const service = String(body.service || '').toLowerCase();
+          if (!['api', 'database', 'r2', 'turnstile', 'otp'].includes(service)) {
+            return jsonResponse(request, env, { error: `Invalid service "${service}".` }, 400);
+          }
+
+          const effective: Record<string, string | undefined> = {};
+          for (const [k, def] of ENV_VAR_MAP.entries()) {
+            const v = workerEnvMap[k]?.trim();
+            effective[k] = v || (!def.isSecret ? dbMeta[`env_meta_${k}`] : undefined);
+          }
+
+          const start = Date.now();
+          let result: { ok: boolean; latencyMs: number; message: string; httpStatus?: number };
+
+          if (service === 'api') {
+            result = { ok: true, latencyMs: Date.now() - start, message: 'Cloudflare Worker API online and authenticated.' };
+          } else if (service === 'database') {
+            const countRow = await db.prepare(`SELECT COUNT(*) as c FROM sqlite_master WHERE type = 'table'`).first<{ c: number }>();
+            result = {
+              ok: true,
+              latencyMs: Date.now() - start,
+              message: `Cloudflare D1 (DB) connected (${Number(countRow?.c || 0)} tables, ${Date.now() - start}ms).`,
+            };
+          } else if (service === 'r2') {
+            if (env.MEDIA_BUCKET) {
+              try {
+                await env.MEDIA_BUCKET.list({ limit: 1 });
+                result = {
+                  ok: true,
+                  latencyMs: Date.now() - start,
+                  message: `Native Cloudflare R2 bucket binding (MEDIA_BUCKET) verified (${Date.now() - start}ms).`,
+                };
+              } catch {
+                result = {
+                  ok: false,
+                  latencyMs: Date.now() - start,
+                  message: 'Native Cloudflare R2 binding (MEDIA_BUCKET) failed to respond.',
+                };
+              }
+            } else {
+              result = await testR2Connection(effective);
+            }
+          } else if (service === 'turnstile') {
+            result = await testTurnstileConnection(effective);
+          } else {
+            result = await testTwilioConnection(effective);
+          }
+
+          await writeAuditLog(db, {
+            actorType: 'admin',
+            actorId: admin.adminId,
+            action: 'system_connection_tested',
+            targetType: 'system_service',
+            targetId: service,
+            details: { ok: result.ok, latencyMs: result.latencyMs },
+            ipAddress: ip,
+          });
+
+          return jsonResponse(request, env, { service, testedAt: new Date().toISOString(), ...result });
+        }
       }
 
       return jsonResponse(request, env, { error: `API endpoint not found: ${method} ${pathname}` }, 404);

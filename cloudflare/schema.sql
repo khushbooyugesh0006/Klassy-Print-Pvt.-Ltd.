@@ -373,4 +373,49 @@ VALUES (1, 'Klassy Print', 'Personalized Printing & Custom Gifts Studio');
 INSERT OR IGNORE INTO billing_settings (id, shop_name, owner_name)
 VALUES (1, 'Klassy Print', 'Khushboo Gupta');
 
+-- Festival Manager Tables (additive, non-destructive, zero demo campaigns)
+CREATE TABLE IF NOT EXISTS festival_campaigns (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  preset_key TEXT NOT NULL DEFAULT 'custom',
+  headline TEXT NOT NULL DEFAULT '',
+  subtitle TEXT NOT NULL DEFAULT '',
+  offer_line TEXT NOT NULL DEFAULT '',
+  cta_text TEXT NOT NULL DEFAULT 'Shop Now',
+  cta_link TEXT NOT NULL DEFAULT '#catalog',
+  theme_json TEXT NOT NULL DEFAULT '{}',
+  effects_json TEXT NOT NULL DEFAULT '{}',
+  start_at TEXT,
+  end_at TEXT,
+  countdown_target TEXT,
+  show_countdown INTEGER NOT NULL DEFAULT 0,
+  is_enabled INTEGER NOT NULL DEFAULT 1,
+  status TEXT NOT NULL DEFAULT 'draft',
+  priority INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS festival_banners (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  campaign_id INTEGER NOT NULL REFERENCES festival_campaigns(id) ON DELETE CASCADE,
+  title TEXT NOT NULL DEFAULT '',
+  subtitle TEXT NOT NULL DEFAULT '',
+  desktop_image_url TEXT NOT NULL DEFAULT '',
+  mobile_image_url TEXT NOT NULL DEFAULT '',
+  cta_text TEXT NOT NULL DEFAULT 'Shop Now',
+  target_link TEXT NOT NULL DEFAULT '#catalog',
+  start_at TEXT,
+  end_at TEXT,
+  is_visible INTEGER NOT NULL DEFAULT 1,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_festival_campaigns_active
+  ON festival_campaigns(is_enabled, status, start_at, end_at);
+CREATE INDEX IF NOT EXISTS idx_festival_banners_campaign
+  ON festival_banners(campaign_id, is_visible, sort_order ASC);
+
+
 

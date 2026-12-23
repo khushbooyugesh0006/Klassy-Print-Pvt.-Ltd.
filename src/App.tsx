@@ -27,6 +27,7 @@ import { AdminPortal } from './components/AdminPortal.tsx';
 import { CartCheckoutDrawer } from './components/CartCheckoutDrawer.tsx';
 import { CustomerAuthModal } from './components/CustomerAuthModal.tsx';
 import { CustomerDashboard } from './components/CustomerDashboard.tsx';
+import { FestivalExperience } from './components/FestivalExperience.tsx';
 import { HeroBannerSlider } from './components/HeroBannerSlider.tsx';
 import { KlassyLogo } from './components/KlassyLogo.tsx';
 import { ProductCard } from './components/ProductCard.tsx';
@@ -40,6 +41,7 @@ import type {
   Category,
   CustomerOrder,
   CustomerSession,
+  FestivalCampaign,
   IntegrationFlags,
   Product,
 } from './types.ts';
@@ -77,6 +79,7 @@ export default function App() {
   // Storefront Data
   const [categories, setCategories] = useState<Category[]>([]);
   const [banners, setBanners] = useState<Banner[]>([]);
+  const [activeFestival, setActiveFestival] = useState<FestivalCampaign | null>(null);
   const [products, setProducts] = useState<Product[]>([]);
   const [loadingProducts, setLoadingProducts] = useState(true);
   const [settings, setSettings] = useState<Record<string, string>>({
@@ -166,11 +169,39 @@ export default function App() {
       });
   }, [applyBrandUpdate]);
 
+  const loadActiveFestival = useCallback(() => {
+    apiFetch<{ activeCampaign: FestivalCampaign | null }>('/api/festivals/active')
+      .then((res) => {
+        setActiveFestival(res.activeCampaign || null);
+      })
+      .catch(() => {
+        setActiveFestival(null);
+      });
+  }, []);
+
   useEffect(() => {
     if (!isAdminRoute) {
       loadBootstrap();
+      loadActiveFestival();
     }
-  }, [isAdminRoute, loadBootstrap]);
+  }, [isAdminRoute, loadBootstrap, loadActiveFestival]);
+
+  // Automatically restore the original Klassy Print theme when a festival campaign ends
+  useEffect(() => {
+    if (!activeFestival?.endAt) return;
+    const endMs = Date.parse(activeFestival.endAt);
+    if (Number.isNaN(endMs)) return;
+    const remaining = endMs - Date.now();
+    if (remaining <= 0) {
+      setActiveFestival(null);
+      return;
+    }
+    const maxDelay = Math.min(remaining + 250, 2147483000);
+    const t = window.setTimeout(() => {
+      loadActiveFestival();
+    }, maxDelay);
+    return () => window.clearTimeout(t);
+  }, [activeFestival, loadActiveFestival]);
 
   useEffect(() => {
     if (!customer) {
@@ -221,11 +252,12 @@ export default function App() {
     if (isAdminRoute) return;
     const onFocus = () => {
       loadBootstrap();
+      loadActiveFestival();
       fetchProducts();
     };
     window.addEventListener('focus', onFocus);
     return () => window.removeEventListener('focus', onFocus);
-  }, [isAdminRoute, loadBootstrap, fetchProducts]);
+  }, [isAdminRoute, loadBootstrap, loadActiveFestival, fetchProducts]);
 
   const handleToggleWishlist = async (productId: number) => {
     if (!customer) {
@@ -455,14 +487,50 @@ export default function App() {
               />
             </div>
 
-            <HeroBannerSlider
-              banners={banners}
-              onSelectCategory={(cat) => {
-                setSelectedCategory(cat || 'all');
-                document.getElementById('catalog')?.scrollIntoView({ behavior: 'smooth' });
-              }}
-              onBrowseCategories={() => setShowCategorySheet(true)}
-            />
+            {activeFestival ? (
+              <FestivalExperience
+                campaign={activeFestival}
+                onNavigate={(link) => {
+                  const clean = String(link || '#catalog').trim();
+                  if (clean.startsWith('#')) {
+                    document.getElementById(clean.slice(1))?.scrollIntoView({ behavior: 'smooth' });
+                    return;
+                  }
+                  if (clean.startsWith('/')) {
+                    try {
+                      const u = new URL(clean, window.location.origin);
+                      const cat = u.searchParams.get('category');
+                      if (cat) {
+                        setSelectedCategory(cat);
+                        document.getElementById('catalog')?.scrollIntoView({ behavior: 'smooth' });
+                        return;
+                      }
+                    } catch {
+                      // fallback below
+                    }
+                    window.location.assign(clean);
+                    return;
+                  }
+                  try {
+                    const u = new URL(clean);
+                    if (u.protocol === 'https:' || u.protocol === 'http:') {
+                      window.location.assign(clean);
+                    }
+                  } catch {
+                    document.getElementById('catalog')?.scrollIntoView({ behavior: 'smooth' });
+                  }
+                }}
+              />
+            ) : (
+              <HeroBannerSlider
+                banners={banners}
+                onSelectCategory={(cat) => {
+                  setSelectedCategory(cat || 'all');
+                  document.getElementById('catalog')?.scrollIntoView({ behavior: 'smooth' });
+                }}
+                onBrowseCategories={() => setShowCategorySheet(true)}
+              />
+            )}
           </div>
         </section>
 

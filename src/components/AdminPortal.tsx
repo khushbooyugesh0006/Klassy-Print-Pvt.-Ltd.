@@ -11,6 +11,7 @@ import {
   FileText,
   FolderTree,
   Image as ImageIcon,
+  KeyRound,
   Lock,
   LogOut,
   Package,
@@ -20,6 +21,7 @@ import {
   Settings,
   Shield,
   ShoppingCart,
+  Sparkles,
   Tag,
   Trash2,
   Users,
@@ -27,6 +29,8 @@ import {
 import { apiFetch, setAdminCsrf } from '../api.ts';
 import type { Category, IntegrationFlags, Product } from '../types.ts';
 import { AdminBrandSettingsPanel } from './AdminBrandSettingsPanel.tsx';
+import { AdminEnvSettingsPanel } from './AdminEnvSettingsPanel.tsx';
+import { AdminFestivalManager } from './AdminFestivalManager.tsx';
 import { AdminInvoicesPanel } from './AdminInvoicesPanel.tsx';
 import { AdminProductFormModal } from './AdminProductFormModal.tsx';
 import { KlassyLogo } from './KlassyLogo.tsx';
@@ -87,7 +91,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onBackToStore }) => {
   const [authBusy, setAuthBusy] = useState(false);
 
   const [tab, setTab] = useState<
-    'dashboard' | 'products' | 'orders' | 'invoices' | 'brand' | 'categories' | 'customers' | 'coupons' | 'banners' | 'payments' | 'backups' | 'settings' | 'logs'
+    'dashboard' | 'products' | 'orders' | 'invoices' | 'brand' | 'categories' | 'customers' | 'coupons' | 'banners' | 'festivals' | 'payments' | 'backups' | 'settings' | 'env' | 'logs'
   >('dashboard');
 
   const [dashboard, setDashboard] = useState<AdminDashboardData | null>(null);
@@ -471,9 +475,11 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onBackToStore }) => {
     { id: 'customers', label: 'Customers', icon: <Users className="w-4 h-4" /> },
     { id: 'coupons', label: 'Coupons', icon: <Tag className="w-4 h-4" /> },
     { id: 'banners', label: 'Banners', icon: <ImageIcon className="w-4 h-4" /> },
+    { id: 'festivals', label: 'Festival Manager', icon: <Sparkles className="w-4 h-4" /> },
     { id: 'payments', label: 'Payments', icon: <CreditCard className="w-4 h-4" /> },
     { id: 'backups', label: 'Backups & Recovery', icon: <Database className="w-4 h-4" /> },
     { id: 'settings', label: 'Store & Secrets', icon: <Settings className="w-4 h-4" /> },
+    { id: 'env', label: 'Environment & API Settings', icon: <KeyRound className="w-4 h-4" /> },
     { id: 'logs', label: 'Audit Logs', icon: <Activity className="w-4 h-4" /> },
   ];
 
@@ -1481,6 +1487,16 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onBackToStore }) => {
         {/* BRAND & LOGO SETTINGS TAB */}
         {tab === 'brand' && (
           <AdminBrandSettingsPanel showAdminNotice={showAdminNotice} />
+        )}
+
+        {/* FESTIVAL MANAGER TAB */}
+        {tab === 'festivals' && (
+          <AdminFestivalManager showAdminNotice={showAdminNotice} />
+        )}
+
+        {/* ENVIRONMENT & API SETTINGS TAB */}
+        {tab === 'env' && (
+          <AdminEnvSettingsPanel showAdminNotice={showAdminNotice} />
         )}
       </main>
 

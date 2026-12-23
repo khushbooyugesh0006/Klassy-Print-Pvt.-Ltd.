@@ -33,6 +33,28 @@ import {
   verifyRazorpayWebhookSignature,
 } from './server/integrations.ts';
 import {
+  buildEnvStatusPayload,
+  ENV_VAR_MAP,
+  NON_SECRET_ENV_KEYS,
+  pushCloudflareWorkerSecret,
+  SECRET_ENV_KEYS,
+  testR2Connection,
+  testTurnstileConnection,
+  testTwilioConnection,
+  validateNonSecretValue,
+  type EnvVarKey,
+} from './server/systemConfig.ts';
+import {
+  computeCampaignState,
+  isBannerLiveNow,
+  mapFestivalBannerRow,
+  mapFestivalCampaignRow,
+  normalizeEffectsConfig,
+  normalizeThemeConfig,
+  sanitizeBannerLink,
+  sanitizeIsoDateOrNull,
+} from './server/festivals.ts';
+import {
   checkRateLimit,
   clearSessionCookie,
   detectBrandAssetFromBuffer,
@@ -253,7 +275,10 @@ function deleteLocalUploadIfUnreferenced(imageUrl: string): void {
   const usedInBanners = db
     .prepare(`SELECT COUNT(*) as c FROM banners WHERE image_url = ?`)
     .get(imageUrl) as { c: number };
-  if (usedInProducts.c > 0 || usedInBanners.c > 0) return;
+  const usedInFestBanners = db
+    .prepare(`SELECT COUNT(*) as c FROM festival_banners WHERE desktop_image_url = ? OR mobile_image_url = ?`)
+    .get(imageUrl, imageUrl) as { c: number };
+  if (usedInProducts.c > 0 || usedInBanners.c > 0 || usedInFestBanners.c > 0) return;
 
   const filename = imageUrl.slice('/uploads/'.length);
   const safePath = resolveSafeUploadPath(UPLOADS_DIR, filename);
@@ -300,6 +325,11 @@ async function startServer() {
     '/admin/auth/claim': ['POST', 'OPTIONS'],
     '/admin/auth/login': ['POST', 'OPTIONS'],
     '/admin/auth/logout': ['POST', 'OPTIONS'],
+    '/admin/system/env': ['GET', 'PUT', 'OPTIONS'],
+    '/admin/system/test-connection': ['POST', 'OPTIONS'],
+    '/festivals/active': ['GET', 'OPTIONS'],
+    '/admin/festivals': ['GET', 'POST', 'OPTIONS'],
+    '/admin/festivals/upload-banner': ['POST', 'OPTIONS'],
   };
 
   app.use('/api', (req, res, next) => {
@@ -3065,6 +3095,593 @@ async function startServer() {
       .prepare(`SELECT * FROM audit_logs ORDER BY id DESC LIMIT 200`)
       .all();
     res.json({ logs });
+  });
+
+  // ================== ADMIN ENVIRONMENT & API SETTINGS (ZERO SECRET LEAKS) ==================
+  function readSystemEnvMetaFromDb(): { dbMeta: Record<string, string>; lastUpdated: string | null } {
+    const rows = db
+      .prepare(`SELECT key, value FROM store_settings WHERE key = 'env_config_updated_at' OR key LIKE 'env_meta_%'`)
+      .all() as Array<{ key: string; value: string }>;
+    const dbMeta: Record<string, string> = {};
+    let lastUpdated: string | null = null;
+    for (const r of rows) {
+      if (r.key === 'env_config_updated_at') {
+        lastUpdated = r.value || null;
+      } else {
+        dbMeta[r.key] = r.value;
+      }
+    }
+    return { dbMeta, lastUpdated };
+  }
+
+  function getEffectiveEnvValues(dbMeta: Record<string, string>): Record<string, string | undefined> {
+    const out: Record<string, string | undefined> = {};
+    for (const [key, def] of ENV_VAR_MAP.entries()) {
+      const fromProcess = process.env[key]?.trim();
+      if (fromProcess) {
+        out[key] = fromProcess;
+      } else if (!def.isSecret && dbMeta[`env_meta_${key}`]) {
+        out[key] = dbMeta[`env_meta_${key}`];
+      } else {
+        out[key] = undefined;
+      }
+    }
+    return out;
+  }
+
+  app.get('/api/admin/system/env', requireAdmin, (_req, res) => {
+    const { dbMeta, lastUpdated } = readSystemEnvMetaFromDb();
+    let dbHealth: { status: 'connected' | 'error'; configured: boolean; engine: string; message: string };
+    try {
+      const row = db.prepare(`SELECT COUNT(*) as c FROM sqlite_master WHERE type = 'table'`).get() as { c: number };
+      dbHealth = {
+        status: 'connected',
+        configured: true,
+        engine: 'SQLite (Local Preview) · Cloudflare D1 Compatible',
+        message: `Database connected with ${row.c} tables active.`,
+      };
+    } catch {
+      dbHealth = {
+        status: 'error',
+        configured: false,
+        engine: 'SQLite',
+        message: 'Unable to query database health.',
+      };
+    }
+
+    const secretSyncAvailable = Boolean(process.env.CF_API_TOKEN?.trim() && process.env.CF_ACCOUNT_ID?.trim());
+    const payload = buildEnvStatusPayload({
+      runtime: 'node-sqlite',
+      envValues: process.env,
+      dbMeta,
+      lastUpdated,
+      dbHealth,
+      secretSyncAvailable,
+    });
+    res.json(payload);
+  });
+
+  app.put('/api/admin/system/env', requireAdmin, async (req: RequestWithAuth, res) => {
+    const rawUpdates = req.body?.updates;
+    if (!rawUpdates || typeof rawUpdates !== 'object' || Array.isArray(rawUpdates)) {
+      res.status(400).json({ error: 'Provide an "updates" object with configuration keys.' });
+      return;
+    }
+
+    const entries = Object.entries(rawUpdates as Record<string, unknown>);
+    if (entries.length === 0) {
+      res.status(400).json({ error: 'No configuration changes submitted.' });
+      return;
+    }
+
+    const updatedNonSecretKeys: string[] = [];
+    const syncedSecretKeys: string[] = [];
+    const secretSyncRequired: string[] = [];
+    const secretErrors: Array<{ key: string; error: string }> = [];
+    const validationErrors: string[] = [];
+
+    const cfApiToken = process.env.CF_API_TOKEN?.trim() || '';
+    const cfAccountId = process.env.CF_ACCOUNT_ID?.trim() || '';
+    const cfWorkerName = process.env.CF_WORKER_NAME?.trim() || 'klassy-print';
+    const canSyncSecrets = Boolean(cfApiToken && cfAccountId);
+
+    for (const [rawKey, rawVal] of entries) {
+      if (!ENV_VAR_MAP.has(rawKey)) {
+        validationErrors.push(`Unsupported configuration key: ${rawKey}`);
+        continue;
+      }
+      const key = rawKey as EnvVarKey;
+      const strVal = String(rawVal ?? '');
+
+      if (NON_SECRET_ENV_KEYS.has(key)) {
+        const checked = validateNonSecretValue(key, strVal);
+        if (!checked.ok) {
+          validationErrors.push(checked.error || `Invalid value for ${key}.`);
+          continue;
+        }
+        db.prepare(
+          `INSERT INTO store_settings (key, value, updated_at) VALUES (?, ?, datetime('now'))
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
+        ).run(`env_meta_${key}`, checked.normalized);
+        updatedNonSecretKeys.push(key);
+      } else if (SECRET_ENV_KEYS.has(key)) {
+        const trimmed = strVal.trim();
+        if (!trimmed) continue; // Ignore blank secret fields so admins can update other keys safely
+        if (trimmed.length < 8) {
+          validationErrors.push(`${key} appears too short to be a valid secret.`);
+          continue;
+        }
+        if (!canSyncSecrets) {
+          secretSyncRequired.push(key);
+          continue;
+        }
+        const pushResult = await pushCloudflareWorkerSecret({
+          cfApiToken,
+          cfAccountId,
+          workerName: cfWorkerName,
+          secretName: key,
+          secretValue: trimmed,
+        });
+        if (pushResult.ok) {
+          syncedSecretKeys.push(key);
+        } else {
+          secretErrors.push({ key, error: pushResult.error || `Failed to sync ${key}.` });
+        }
+      }
+    }
+
+    if (validationErrors.length > 0) {
+      res.status(400).json({ error: validationErrors[0], validationErrors });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    if (updatedNonSecretKeys.length > 0 || syncedSecretKeys.length > 0) {
+      db.prepare(
+        `INSERT INTO store_settings (key, value, updated_at) VALUES ('env_config_updated_at', ?, datetime('now'))
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
+      ).run(nowIso);
+    }
+
+    writeAuditLog({
+      actorType: 'admin',
+      actorId: req.admin!.adminId,
+      action: 'env_config_updated',
+      targetType: 'system_env',
+      targetId: 'configuration',
+      // Audit log records ONLY key names, NEVER secret values
+      details: {
+        updatedNonSecretKeys,
+        syncedSecretKeys,
+        secretSyncRequired,
+        secretErrorKeys: secretErrors.map((e) => e.key),
+      },
+      ipAddress: getClientIp(req),
+    });
+
+    const { dbMeta, lastUpdated } = readSystemEnvMetaFromDb();
+    const statusPayload = buildEnvStatusPayload({
+      runtime: 'node-sqlite',
+      envValues: process.env,
+      dbMeta,
+      lastUpdated,
+      dbHealth: {
+        status: 'connected',
+        configured: true,
+        engine: 'SQLite (Local Preview) · Cloudflare D1 Compatible',
+        message: 'Database connected.',
+      },
+      secretSyncAvailable: canSyncSecrets,
+    });
+
+    res.status(secretErrors.length > 0 ? 502 : 200).json({
+      ok: secretErrors.length === 0 && secretSyncRequired.length === 0,
+      updatedNonSecretKeys,
+      syncedSecretKeys,
+      secretSyncRequired,
+      secretErrors,
+      wranglerCommands: secretSyncRequired.map((k) => `npx wrangler secret put ${k}`),
+      lastUpdated,
+      config: statusPayload,
+    });
+  });
+
+  app.post('/api/admin/system/test-connection', requireAdmin, async (req: RequestWithAuth, res) => {
+    const service = String(req.body?.service || '').toLowerCase();
+    const allowedServices = ['api', 'database', 'r2', 'turnstile', 'otp'];
+    if (!allowedServices.includes(service)) {
+      res.status(400).json({ error: `Invalid service "${service}".` });
+      return;
+    }
+
+    const { dbMeta } = readSystemEnvMetaFromDb();
+    const effective = getEffectiveEnvValues(dbMeta);
+    const start = Date.now();
+    let result: { ok: boolean; latencyMs: number; message: string; httpStatus?: number };
+
+    if (service === 'api') {
+      result = {
+        ok: true,
+        latencyMs: Date.now() - start,
+        message: 'Backend API endpoint responded cleanly and admin session is valid.',
+      };
+    } else if (service === 'database') {
+      try {
+        const countRow = db.prepare(`SELECT COUNT(*) as c FROM sqlite_master WHERE type = 'table'`).get() as { c: number };
+        result = {
+          ok: true,
+          latencyMs: Date.now() - start,
+          message: `Database connected cleanly (${countRow.c} tables verified, ${Date.now() - start}ms).`,
+        };
+      } catch {
+        result = {
+          ok: false,
+          latencyMs: Date.now() - start,
+          message: 'Database query failed during health check.',
+        };
+      }
+    } else if (service === 'r2') {
+      result = await testR2Connection(effective);
+    } else if (service === 'turnstile') {
+      result = await testTurnstileConnection(effective);
+    } else {
+      result = await testTwilioConnection(effective);
+    }
+
+    writeAuditLog({
+      actorType: 'admin',
+      actorId: req.admin!.adminId,
+      action: 'system_connection_tested',
+      targetType: 'system_service',
+      targetId: service,
+      details: { ok: result.ok, latencyMs: result.latencyMs },
+      ipAddress: getClientIp(req),
+    });
+
+    res.json({
+      service,
+      testedAt: new Date().toISOString(),
+      ...result,
+    });
+  });
+
+  // ================== FESTIVAL MANAGER (PUBLIC + ADMIN + R2 BANNERS) ==================
+  function loadFestivalCampaignById(id: number) {
+    const row = db.prepare(`SELECT * FROM festival_campaigns WHERE id = ?`).get(id) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    const banners = (
+      db
+        .prepare(`SELECT * FROM festival_banners WHERE campaign_id = ? ORDER BY sort_order ASC, id ASC`)
+        .all(id) as Array<Record<string, unknown>>
+    ).map(mapFestivalBannerRow);
+    return mapFestivalCampaignRow(row, banners);
+  }
+
+  app.get('/api/festivals/active', (_req, res) => {
+    const nowMs = Date.now();
+    const rows = db
+      .prepare(
+        `SELECT * FROM festival_campaigns
+         WHERE is_enabled = 1 AND status = 'published'
+         ORDER BY priority DESC, id DESC`
+      )
+      .all() as Array<Record<string, unknown>>;
+
+    for (const row of rows) {
+      const startAt = row.start_at ? String(row.start_at) : null;
+      const endAt = row.end_at ? String(row.end_at) : null;
+      const state = computeCampaignState({ isEnabled: true, status: 'published', startAt, endAt }, nowMs);
+      if (state === 'live') {
+        const allBanners = (
+          db
+            .prepare(`SELECT * FROM festival_banners WHERE campaign_id = ? ORDER BY sort_order ASC, id ASC`)
+            .all(Number(row.id)) as Array<Record<string, unknown>>
+        ).map(mapFestivalBannerRow);
+        const liveBanners = allBanners.filter((b) => isBannerLiveNow(b, nowMs));
+        res.json({
+          activeCampaign: mapFestivalCampaignRow(row, liveBanners),
+          serverTime: new Date(nowMs).toISOString(),
+        });
+        return;
+      }
+    }
+
+    res.json({ activeCampaign: null, serverTime: new Date(nowMs).toISOString() });
+  });
+
+  app.get('/api/admin/festivals', requireAdmin, (_req, res) => {
+    const rows = db
+      .prepare(`SELECT * FROM festival_campaigns ORDER BY priority DESC, id DESC`)
+      .all() as Array<Record<string, unknown>>;
+    const campaigns = rows.map((row) => {
+      const banners = (
+        db
+          .prepare(`SELECT * FROM festival_banners WHERE campaign_id = ? ORDER BY sort_order ASC, id ASC`)
+          .all(Number(row.id)) as Array<Record<string, unknown>>
+      ).map(mapFestivalBannerRow);
+      return mapFestivalCampaignRow(row, banners);
+    });
+    res.json({ campaigns, r2Active: isR2Configured(), serverTime: new Date().toISOString() });
+  });
+
+  app.post('/api/admin/festivals/upload-banner', requireAdmin, upload.single('file'), async (req: RequestWithAuth, res) => {
+    const file = req.file;
+    if (!file) {
+      res.status(400).json({ error: 'Select a valid banner image file.' });
+      return;
+    }
+    const ext = detectImageExtensionFromMagicBytes(file.buffer);
+    if (!ext) {
+      res.status(400).json({ error: 'Unsupported file type. Upload a valid JPG, PNG, WEBP, or GIF image (max 5MB).' });
+      return;
+    }
+    const stored = await storeUploadedImage(file.buffer, ext, 'banners', UPLOADS_DIR);
+    writeAuditLog({
+      actorType: 'admin',
+      actorId: req.admin!.adminId,
+      action: 'festival_banner_uploaded',
+      targetType: 'festival_banner_media',
+      targetId: stored.key,
+      details: { storageProvider: stored.storageProvider },
+      ipAddress: getClientIp(req),
+    });
+    res.status(201).json({ url: stored.url, storageProvider: stored.storageProvider });
+  });
+
+  app.post('/api/admin/festivals', requireAdmin, (req: RequestWithAuth, res) => {
+    const b = req.body || {};
+    const name = String(b.name || '').trim().slice(0, 120);
+    if (!name) {
+      res.status(400).json({ error: 'Campaign name is required.' });
+      return;
+    }
+    const startAt = sanitizeIsoDateOrNull(b.startAt);
+    const endAt = sanitizeIsoDateOrNull(b.endAt);
+    if (startAt && endAt && Date.parse(endAt) <= Date.parse(startAt)) {
+      res.status(400).json({ error: 'End date must be after the start date.' });
+      return;
+    }
+    const status = b.status === 'published' || b.status === 'paused' ? b.status : 'draft';
+    const info = db
+      .prepare(
+        `INSERT INTO festival_campaigns (
+           name, preset_key, headline, subtitle, offer_line, cta_text, cta_link,
+           theme_json, effects_json, start_at, end_at, countdown_target,
+           show_countdown, is_enabled, status, priority
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        name,
+        String(b.presetKey || 'custom').trim().slice(0, 48),
+        String(b.headline || name).trim().slice(0, 140),
+        String(b.subtitle || '').trim().slice(0, 220),
+        String(b.offerLine || '').trim().slice(0, 220),
+        String(b.ctaText || 'Shop Now').trim().slice(0, 60),
+        sanitizeBannerLink(b.ctaLink, '#catalog'),
+        JSON.stringify(normalizeThemeConfig(b.theme)),
+        JSON.stringify(normalizeEffectsConfig(b.effects)),
+        startAt,
+        endAt,
+        sanitizeIsoDateOrNull(b.countdownTarget),
+        b.showCountdown ? 1 : 0,
+        b.isEnabled === false ? 0 : 1,
+        status,
+        Number.isFinite(Number(b.priority)) ? Number(b.priority) : 0
+      );
+
+    const newId = Number(info.lastInsertRowid);
+    writeAuditLog({
+      actorType: 'admin',
+      actorId: req.admin!.adminId,
+      action: 'festival_campaign_created',
+      targetType: 'festival_campaign',
+      targetId: String(newId),
+      details: { name, presetKey: b.presetKey || 'custom', status },
+      ipAddress: getClientIp(req),
+    });
+    res.status(201).json({ ok: true, campaign: loadFestivalCampaignById(newId) });
+  });
+
+  app.put('/api/admin/festivals/:id', requireAdmin, (req: RequestWithAuth, res) => {
+    const id = Number(req.params.id);
+    const existing = db.prepare(`SELECT * FROM festival_campaigns WHERE id = ?`).get(id) as Record<string, unknown> | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Festival campaign not found.' });
+      return;
+    }
+    const b = req.body || {};
+    const name = String(b.name ?? existing.name).trim().slice(0, 120);
+    if (!name) {
+      res.status(400).json({ error: 'Campaign name cannot be empty.' });
+      return;
+    }
+    const startAt = b.startAt !== undefined ? sanitizeIsoDateOrNull(b.startAt) : (existing.start_at ? String(existing.start_at) : null);
+    const endAt = b.endAt !== undefined ? sanitizeIsoDateOrNull(b.endAt) : (existing.end_at ? String(existing.end_at) : null);
+    if (startAt && endAt && Date.parse(endAt) <= Date.parse(startAt)) {
+      res.status(400).json({ error: 'End date must be after the start date.' });
+      return;
+    }
+    const status = b.status === 'draft' || b.status === 'published' || b.status === 'paused' ? b.status : String(existing.status);
+    db.prepare(
+      `UPDATE festival_campaigns
+       SET name = ?, preset_key = ?, headline = ?, subtitle = ?, offer_line = ?, cta_text = ?, cta_link = ?,
+           theme_json = ?, effects_json = ?, start_at = ?, end_at = ?, countdown_target = ?,
+           show_countdown = ?, is_enabled = ?, status = ?, priority = ?, updated_at = datetime('now')
+       WHERE id = ?`
+    ).run(
+      name,
+      String(b.presetKey ?? existing.preset_key).trim().slice(0, 48),
+      String(b.headline ?? existing.headline).trim().slice(0, 140),
+      String(b.subtitle ?? existing.subtitle).trim().slice(0, 220),
+      String(b.offerLine ?? existing.offer_line).trim().slice(0, 220),
+      String(b.ctaText ?? existing.cta_text).trim().slice(0, 60),
+      sanitizeBannerLink(b.ctaLink ?? existing.cta_link, '#catalog'),
+      JSON.stringify(normalizeThemeConfig(b.theme ?? JSON.parse(String(existing.theme_json || '{}')))),
+      JSON.stringify(normalizeEffectsConfig(b.effects ?? JSON.parse(String(existing.effects_json || '{}')))),
+      startAt,
+      endAt,
+      b.countdownTarget !== undefined
+        ? sanitizeIsoDateOrNull(b.countdownTarget)
+        : existing.countdown_target
+          ? String(existing.countdown_target)
+          : null,
+      b.showCountdown !== undefined ? (b.showCountdown ? 1 : 0) : Number(existing.show_countdown || 0),
+      b.isEnabled !== undefined ? (b.isEnabled ? 1 : 0) : Number(existing.is_enabled ?? 1),
+      status,
+      b.priority !== undefined && Number.isFinite(Number(b.priority)) ? Number(b.priority) : Number(existing.priority || 0),
+      id
+    );
+
+    writeAuditLog({
+      actorType: 'admin',
+      actorId: req.admin!.adminId,
+      action: 'festival_campaign_updated',
+      targetType: 'festival_campaign',
+      targetId: String(id),
+      details: { name, status },
+      ipAddress: getClientIp(req),
+    });
+    res.json({ ok: true, campaign: loadFestivalCampaignById(id) });
+  });
+
+  app.post('/api/admin/festivals/:id/toggle', requireAdmin, (req: RequestWithAuth, res) => {
+    const id = Number(req.params.id);
+    const existing = db.prepare(`SELECT id, name, is_enabled, status FROM festival_campaigns WHERE id = ?`).get(id) as
+      | { id: number; name: string; is_enabled: number; status: string }
+      | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Festival campaign not found.' });
+      return;
+    }
+    const nextEnabled = req.body?.isEnabled !== undefined ? (req.body.isEnabled ? 1 : 0) : existing.is_enabled === 1 ? 0 : 1;
+    const nextStatus = nextEnabled === 1 && existing.status === 'paused' ? 'published' : existing.status;
+    db.prepare(`UPDATE festival_campaigns SET is_enabled = ?, status = ?, updated_at = datetime('now') WHERE id = ?`).run(
+      nextEnabled,
+      nextStatus,
+      id
+    );
+    writeAuditLog({
+      actorType: 'admin',
+      actorId: req.admin!.adminId,
+      action: nextEnabled === 1 ? 'festival_campaign_enabled' : 'festival_campaign_disabled',
+      targetType: 'festival_campaign',
+      targetId: String(id),
+      details: { name: existing.name },
+      ipAddress: getClientIp(req),
+    });
+    res.json({ ok: true, campaign: loadFestivalCampaignById(id) });
+  });
+
+  app.delete('/api/admin/festivals/:id', requireAdmin, (req: RequestWithAuth, res) => {
+    const id = Number(req.params.id);
+    const existing = db.prepare(`SELECT id, name FROM festival_campaigns WHERE id = ?`).get(id) as
+      | { id: number; name: string }
+      | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Festival campaign not found.' });
+      return;
+    }
+    const banners = db
+      .prepare(`SELECT desktop_image_url, mobile_image_url FROM festival_banners WHERE campaign_id = ?`)
+      .all(id) as Array<{ desktop_image_url: string; mobile_image_url: string }>;
+    db.prepare(`DELETE FROM festival_campaigns WHERE id = ?`).run(id);
+    for (const b of banners) {
+      if (b.desktop_image_url) deleteLocalUploadIfUnreferenced(b.desktop_image_url);
+      if (b.mobile_image_url) deleteLocalUploadIfUnreferenced(b.mobile_image_url);
+    }
+    writeAuditLog({
+      actorType: 'admin',
+      actorId: req.admin!.adminId,
+      action: 'festival_campaign_deleted',
+      targetType: 'festival_campaign',
+      targetId: String(id),
+      details: { name: existing.name },
+      ipAddress: getClientIp(req),
+    });
+    res.json({ ok: true, deletedId: id });
+  });
+
+  app.post('/api/admin/festivals/:id/banners', requireAdmin, (req: RequestWithAuth, res) => {
+    const campaignId = Number(req.params.id);
+    const exists = db.prepare(`SELECT id FROM festival_campaigns WHERE id = ?`).get(campaignId);
+    if (!exists) {
+      res.status(404).json({ error: 'Festival campaign not found.' });
+      return;
+    }
+    const b = req.body || {};
+    const desktopImageUrl = sanitizeImageUrl(String(b.desktopImageUrl || ''));
+    const mobileImageUrl = sanitizeImageUrl(String(b.mobileImageUrl || ''));
+    if (!desktopImageUrl && !mobileImageUrl) {
+      res.status(400).json({ error: 'Upload or provide at least a desktop or mobile banner image.' });
+      return;
+    }
+    const info = db
+      .prepare(
+        `INSERT INTO festival_banners (
+           campaign_id, title, subtitle, desktop_image_url, mobile_image_url,
+           cta_text, target_link, start_at, end_at, is_visible, sort_order
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        campaignId,
+        String(b.title || '').trim().slice(0, 140),
+        String(b.subtitle || '').trim().slice(0, 220),
+        desktopImageUrl,
+        mobileImageUrl,
+        String(b.ctaText || 'Shop Now').trim().slice(0, 60),
+        sanitizeBannerLink(b.targetLink, '#catalog'),
+        sanitizeIsoDateOrNull(b.startAt),
+        sanitizeIsoDateOrNull(b.endAt),
+        b.isVisible === false ? 0 : 1,
+        Number(b.sortOrder || 0)
+      );
+    res.status(201).json({ ok: true, bannerId: Number(info.lastInsertRowid), campaign: loadFestivalCampaignById(campaignId) });
+  });
+
+  app.put('/api/admin/festivals/banners/:bannerId', requireAdmin, (req: RequestWithAuth, res) => {
+    const bannerId = Number(req.params.bannerId);
+    const existing = db.prepare(`SELECT * FROM festival_banners WHERE id = ?`).get(bannerId) as
+      | Record<string, unknown>
+      | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Festival banner not found.' });
+      return;
+    }
+    const b = req.body || {};
+    db.prepare(
+      `UPDATE festival_banners
+       SET title = ?, subtitle = ?, desktop_image_url = ?, mobile_image_url = ?,
+           cta_text = ?, target_link = ?, start_at = ?, end_at = ?, is_visible = ?, sort_order = ?
+       WHERE id = ?`
+    ).run(
+      String(b.title ?? existing.title).trim().slice(0, 140),
+      String(b.subtitle ?? existing.subtitle).trim().slice(0, 220),
+      b.desktopImageUrl !== undefined ? sanitizeImageUrl(String(b.desktopImageUrl)) : String(existing.desktop_image_url),
+      b.mobileImageUrl !== undefined ? sanitizeImageUrl(String(b.mobileImageUrl)) : String(existing.mobile_image_url),
+      String(b.ctaText ?? existing.cta_text).trim().slice(0, 60),
+      sanitizeBannerLink(b.targetLink ?? existing.target_link, '#catalog'),
+      b.startAt !== undefined ? sanitizeIsoDateOrNull(b.startAt) : existing.start_at ? String(existing.start_at) : null,
+      b.endAt !== undefined ? sanitizeIsoDateOrNull(b.endAt) : existing.end_at ? String(existing.end_at) : null,
+      b.isVisible !== undefined ? (b.isVisible ? 1 : 0) : Number(existing.is_visible ?? 1),
+      b.sortOrder !== undefined ? Number(b.sortOrder || 0) : Number(existing.sort_order || 0),
+      bannerId
+    );
+    res.json({ ok: true, campaign: loadFestivalCampaignById(Number(existing.campaign_id)) });
+  });
+
+  app.delete('/api/admin/festivals/banners/:bannerId', requireAdmin, (req: RequestWithAuth, res) => {
+    const bannerId = Number(req.params.bannerId);
+    const existing = db
+      .prepare(`SELECT id, campaign_id, desktop_image_url, mobile_image_url FROM festival_banners WHERE id = ?`)
+      .get(bannerId) as { id: number; campaign_id: number; desktop_image_url: string; mobile_image_url: string } | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Festival banner not found.' });
+      return;
+    }
+    db.prepare(`DELETE FROM festival_banners WHERE id = ?`).run(bannerId);
+    if (existing.desktop_image_url) deleteLocalUploadIfUnreferenced(existing.desktop_image_url);
+    if (existing.mobile_image_url) deleteLocalUploadIfUnreferenced(existing.mobile_image_url);
+    res.json({ ok: true, campaign: loadFestivalCampaignById(existing.campaign_id) });
   });
 
   // ================== CUSTOMER ORDER DOCUMENTS (INVOICE / CHALLAN / RECEIPT) ==================
